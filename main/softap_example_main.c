@@ -19,6 +19,7 @@
 
 */
 #include <string.h>
+#include <stdlib.h>
 #include "freertos/portmacro.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -54,7 +55,56 @@ static const char *TAG = "wifi softAP";
 // Texto de prueba que luego se podrá sustituir por los datos recibidos por UART.
 static char page_text[257] = "Esperando una trama UART terminada en salto de línea...";
 static portMUX_TYPE page_text_mux = portMUX_INITIALIZER_UNLOCKED;
+static httpd_handle_t web_server;
 
+/**
+ * @brief  Structure for pending WebSocket messages
+ */
+typedef struct {
+    size_t length;
+    char text[sizeof(page_text)];
+} ws_pending_message_t;
+
+/**
+ * @brief  Work function for sending WebSocket messages
+ * @param  argument Pointer to the pending message
+ */
+static void websocket_send_work(void *argument)
+{
+    ws_pending_message_t *message = argument;
+    int client_fds[CONFIG_ESP_MAX_STA_CONN + 2];
+    size_t client_count = sizeof(client_fds) / sizeof(client_fds[0]);
+
+    if (httpd_get_client_list(web_server, &client_count, client_fds) == ESP_OK) {
+        httpd_ws_frame_t frame = {
+            .type = HTTPD_WS_TYPE_TEXT,
+            .payload = (uint8_t *)message->text,
+            .len = message->length,
+        };
+        for (size_t i = 0; i < client_count; ++i) {
+            if (httpd_ws_get_fd_info(web_server, client_fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
+                // This work already runs in the HTTP server task. Use its direct
+                // frame-send API here; the synchronous API would wait on this
+                // same task and deadlock the server's control queue.
+                // esp_err_t err = httpd_ws_send_data(web_server, client_fds[i], &frame); // Do not use this,
+                // it queues work on the same task and deadlocks.
+                esp_err_t err = httpd_ws_send_frame_async(web_server, client_fds[i], &frame);
+                if (err != ESP_OK) {
+                    ESP_LOGW(TAG, "WebSocket send failed for fd %d: %s",
+                             client_fds[i], esp_err_to_name(err));
+                }
+            }
+        }
+    }
+    free(message);
+}
+
+/**
+ * @brief  Callback function for handling received UART lines
+ * @param  line    Pointer to the received line
+ * @param  length  Length of the received line
+ * @param  context Context pointer
+ */
 static void uart_line_callback(const char *line, size_t length, void *context)
 {
     (void)context;
@@ -68,8 +118,31 @@ static void uart_line_callback(const char *line, size_t length, void *context)
     portEXIT_CRITICAL(&page_text_mux);
 
     ESP_LOGI(TAG, "UART frame received (%u bytes)", (unsigned)length);
+
+    if (web_server != NULL) {
+        ws_pending_message_t *message = malloc(sizeof(*message));
+        if (message != NULL) {
+            message->length = length;
+            memcpy(message->text, line, length);
+            message->text[length] = '\0';
+            esp_err_t err = httpd_queue_work(web_server, websocket_send_work, message);
+            if (err != ESP_OK) {
+                free(message);
+                ESP_LOGW(TAG, "Could not queue UART frame for WebSocket: %s", esp_err_to_name(err));
+            }
+        } else {
+            ESP_LOGW(TAG, "No memory to queue UART frame for WebSocket");
+        }
+    }
 }
 
+/**
+ * @brief  Escape HTML characters in a string
+ * @param  output      Buffer to store the escaped string
+ * @param  output_size Size of the output buffer
+ * @param  input       String to escape
+ * @return              Number of characters written to the output buffer
+ */
 static size_t html_escape(char *output, size_t output_size, const char *input)
 {
     size_t used = 0;
@@ -107,8 +180,15 @@ static esp_err_t root_get_handler(httpd_req_t *req)
 {
     static const char page_start[] =
         "<!doctype html><html><head><meta charset=\"utf-8\">"
-        "<title>ESP32-C5</title></head><body><pre>";
-    static const char page_end[] = "</pre></body></html>";
+        "<title>ESP32-C5</title></head><body><pre id=\"output\">";
+    static const char page_end[] =
+        "</pre><script>"
+        "const out=document.getElementById('output');"
+        "let lines=out.textContent.startsWith('Esperando')?[]:[out.textContent];"
+        "const ws=new WebSocket('ws://'+location.host+'/ws');"
+        "ws.onmessage=e=>{lines.push(e.data);if(lines.length>20)lines.shift();out.textContent=lines.join('\\n');};"
+        "ws.onclose=()=>{out.textContent+='\\n[WebSocket desconectado]';};"
+        "</script></body></html>";
     char text_snapshot[sizeof(page_text)];
     char escaped_text[sizeof(page_text) * 6];
 
@@ -126,24 +206,69 @@ static esp_err_t root_get_handler(httpd_req_t *req)
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
+
+/** */
+static esp_err_t websocket_origin_check(httpd_req_t *req)
+{
+    char origin[64];
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) != ESP_OK ||
+        strcmp(origin, "http://192.168.4.1") != 0) {
+        ESP_LOGW(TAG, "Rejected WebSocket handshake from an unexpected Origin");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t websocket_handler(httpd_req_t *req)
+{
+    // This project currently only streams UART data to the browser; incoming
+    // application messages are consumed and ignored until commands are added.
+    uint8_t payload[128];
+    httpd_ws_frame_t frame = { .type = HTTPD_WS_TYPE_TEXT };
+    esp_err_t err = httpd_ws_recv_frame(req, &frame, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (frame.len > sizeof(payload)) {
+        ESP_LOGW(TAG, "Rejected oversized WebSocket message (%u bytes)", (unsigned)frame.len);
+        return ESP_FAIL;
+    }
+    frame.payload = payload;
+    err = httpd_ws_recv_frame(req, &frame, sizeof(payload));
+    if (err == ESP_OK && frame.len > 0) {
+        ESP_LOGI(TAG, "Ignored %u-byte WebSocket client message", (unsigned)frame.len);
+    }
+    return err;
+}
+
 /**
  * @brief  Start the web server
  * @note  This function initializes and starts the HTTP server.
  */
 static void start_web_server(void)
 {
-    httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.max_open_sockets = CONFIG_ESP_MAX_STA_CONN + 2;
     httpd_uri_t root = {
         .uri = "/",
         .method = HTTP_GET,
         .handler = root_get_handler,
         .user_ctx = NULL,
     };
+    httpd_uri_t websocket = {
+        .uri = "/ws",
+        .method = HTTP_GET,
+        .handler = websocket_handler,
+        .user_ctx = NULL,
+        .is_websocket = true,
+        .ws_pre_handshake_cb = websocket_origin_check,
+    };
 
-    ESP_ERROR_CHECK(httpd_start(&server, &config));
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &root));
+    ESP_ERROR_CHECK(httpd_start(&web_server, &config));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(web_server, &root));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(web_server, &websocket));
     ESP_LOGI(TAG, "Web page available at http://192.168.4.1/");
+    ESP_LOGI(TAG, "WebSocket streaming endpoint: ws://192.168.4.1/ws");
 }
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
@@ -224,6 +349,6 @@ void app_main(void)
 
     ESP_LOGI(TAG, "ESP_WIFI_MODE_AP");
     wifi_init_softap();
-    ESP_ERROR_CHECK(uart_hal_start(uart_line_callback, NULL));
     start_web_server();
+    ESP_ERROR_CHECK(uart_hal_start(uart_line_callback, NULL));
 }
