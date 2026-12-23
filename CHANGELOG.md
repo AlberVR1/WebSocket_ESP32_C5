@@ -11,6 +11,9 @@ Registro de los cambios funcionales relevantes del proyecto. Las fechas y versio
 - Recepción UART configurada a 115200 baudios, 8N1, RX en GPIO24 y TX en GPIO23. Cada trama se delimita con `\n`; se admite `\r\n`.
 - Envío de tramas UART recibidas a clientes WebSocket conectados en `ws://192.168.4.1/ws`.
 - Validación del origen durante el handshake del WebSocket.
+- Driver WS2812/NeoPixel en GPIO27 con RMT y control de brillo por UI (0-255); test de arranque. Se eliminó el HAL PWM para LEDs separados.
+- Opcion de barrido R->G->B->R: cada transicion dura 5 s y se repite hasta que un color lo detiene; la UI incluye el boton Barrido.
+- Controles de color en la página web: los mensajes `LED:<COLOR>:<BRILLO>` por WebSocket ajustan el WS2812 y no se reenvían a UART1.
 
 ### Verificado
 - El firmware se compiló y se flasheó en la placa ESP32-C5-WROOM-1.
@@ -20,4 +23,5 @@ Registro de los cambios funcionales relevantes del proyecto. Las fechas y versio
 ### Notas
 - La compilación revisada ocupaba `0xF7170` bytes de una partición de aplicación de `0x100000` bytes; ESP-IDF indicó aproximadamente 3 % libre. Este valor puede cambiar al modificar el firmware.
 - La configuración actual de compilación declara una Flash de 2 MiB. La capacidad física del módulo y el tamaño configurado para el proyecto son datos distintos.
+- El LED onboard es un WS2812/NeoPixel en GPIO27; se controla con RMT, no con PWM. El brillo se escala antes de enviar la trama.
 

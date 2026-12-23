@@ -43,4 +43,37 @@ menu "Example Configuration"
         default 600
         help
             GTK rekeying interval in seconds.
+
+    menu "RGB LED (WS2812)"
+
+    config ESP_RGB_LED_ENABLE
+        bool "Enable WS2812 RGB LED driver"
+        default y
+        help
+            Enable the RMT/WS2812 driver for the onboard addressable LED.
+
+    config ESP_RGB_LED_GPIO
+        int "WS2812 GPIO"
+        default 27
+        range 0 28
+        help
+            GPIO connected to the WS2812 data line. On the ESP32-C5-DevKitC-1
+            this is GPIO27.
+
+    config ESP_RGB_LED_NUM_LEDS
+        int "Number of WS2812 LEDs"
+        default 1
+        range 1 16
+        help
+            Number of addressable LEDs in the strip.
+
+    config ESP_RGB_LED_BOOT_TEST
+        bool "Run WS2812 boot test"
+        default y
+        help
+            Cycle red, green, blue and white for one second each at
+            startup, then turn the LED off. Useful to verify the wiring
+            before using the web interface.
+
+    endmenu
 endmenu

@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "driver/uart.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -98,4 +99,23 @@ esp_err_t uart_hal_start(uart_hal_line_callback_t callback, void *context)
     ESP_LOGI(TAG, "UART1 ready: RX=GPIO%d, TX=GPIO%d, %d baud 8N1",
              UART_HAL_RX_GPIO, UART_HAL_TX_GPIO, UART_HAL_BAUD_RATE);
     return ESP_OK;
+}
+
+esp_err_t uart_hal_write_line(const char *line, size_t length)
+{
+    if (line == NULL || length == 0 || length > 127) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t output[128];
+    for (size_t i = 0; i < length; ++i) {
+        if (line[i] == '\n' || line[i] == '\r') {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    memcpy(output, line, length);
+    output[length] = '\n';
+
+    int written = uart_write_bytes(UART_HAL_PORT, output, length + 1);
+    return written == (int)(length + 1) ? ESP_OK : ESP_FAIL;
 }
